@@ -26,7 +26,7 @@ def classify_relationship(theta: float) -> str:
         return "Second"
     if theta < RELATION_THRESHOLDS[3][0]:
         return "First"
-    return "MZT"
+    return "Identical/MZT"
 
 
 def classify_relationship_interval(theta: float, se: float) -> str:
@@ -36,7 +36,16 @@ def classify_relationship_interval(theta: float, se: float) -> str:
     lower_rel = classify_relationship(theta - 2.0 * se)
     if upper_rel == lower_rel:
         return upper_rel
-    return f"{upper_rel} - {lower_rel}"
+    return f"{upper_rel}-{lower_rel}"
+
+
+def _binomial_se_floor(theta: float, epmr: float, overlap_n: int) -> float:
+    if overlap_n <= 0 or np.isnan(theta) or np.isnan(epmr) or epmr <= 0.0:
+        return np.nan
+    theta_eff = min(max(float(theta), 0.0), 0.5)
+    q_bar = min(max((1.0 - theta_eff) * float(epmr), 0.0), 1.0)
+    var_pmr = (q_bar * (1.0 - q_bar)) / float(overlap_n)
+    return float(np.sqrt(max(var_pmr, 0.0)) / float(epmr))
 
 
 def _assign_jackknife_blocks(
@@ -58,11 +67,17 @@ def _assign_jackknife_blocks(
     return block_ids.astype(np.int64), len(unique_blocks)
 
 
+def _valid_geno_mask(arr: np.ndarray) -> np.ndarray:
+    if np.issubdtype(arr.dtype, np.integer):
+        return arr >= 0
+    return ~np.isnan(arr)
+
+
 def _source_callrate(genotypes: np.ndarray, sample_indices: np.ndarray) -> np.ndarray:
     if sample_indices.size == 0:
         return np.zeros(genotypes.shape[0], dtype=float)
     subset = genotypes[:, sample_indices]
-    return np.mean(~np.isnan(subset), axis=1)
+    return np.mean(_valid_geno_mask(subset), axis=1)
 
 
 def estimate_source_freqs(
@@ -75,15 +90,26 @@ def estimate_source_freqs(
     source_sizes: Dict[str, int] = {}
     callrates: Dict[str, np.ndarray] = {}
     freq_cols: Dict[str, np.ndarray] = {}
+    is_int = np.issubdtype(genotypes.dtype, np.integer)
 
     for pop in source_pops:
         idx = np.where(pop_arr == pop)[0]
         if idx.size == 0:
             raise ValueError(f"No samples found for source population '{pop}'")
-        source_sizes[pop] = int(idx.size)
+        n_pop = int(idx.size)
+        source_sizes[pop] = n_pop
         source_gt = genotypes[:, idx]
-        freq_cols[pop] = np.nanmean(source_gt / 2.0, axis=1)
-        callrates[pop] = _source_callrate(genotypes, idx)
+        if is_int:
+            valid = source_gt >= 0
+            counts = np.sum(valid, axis=1, dtype=np.int64)
+            allele_sums = np.sum(np.where(valid, source_gt, 0), axis=1, dtype=np.int64)
+        else:
+            valid = ~np.isnan(source_gt)
+            counts = np.sum(valid, axis=1, dtype=np.int64)
+            allele_sums = np.nansum(source_gt, axis=1)
+        callrates[pop] = counts.astype(float) / float(n_pop)
+        with np.errstate(divide="ignore", invalid="ignore"):
+            freq_cols[pop] = np.where(counts > 0, allele_sums.astype(float) / (2.0 * counts.astype(float)), np.nan)
 
     df = pd.DataFrame(freq_cols)
     return df, source_sizes, callrates
@@ -98,19 +124,27 @@ def _correction_factor(size: float, ploidy: str, avg_callrate: float) -> float:
     return scale / (scale - 1.0)
 
 
+def _correction_factor_array(size: float, ploidy: str, avg_callrate: np.ndarray) -> np.ndarray:
+    effective_n = np.maximum(size * avg_callrate, 1.01)
+    ploidy_factor = 2.0 if str(ploidy).lower() == "diploid" else 1.0
+    scale = ploidy_factor * effective_n
+    return np.where(scale <= 1.0, 1.0, scale / (scale - 1.0))
+
+
 def compute_median_pmr(genotypes: np.ndarray, sample_indices: List[int]) -> float:
     pmr_values = []
     gt = genotypes[:, sample_indices]
+    is_int = np.issubdtype(gt.dtype, np.integer)
     for i1, i2 in combinations(range(len(sample_indices)), 2):
         g1 = gt[:, i1]
         g2 = gt[:, i2]
-        overlap = (~np.isnan(g1)) & (~np.isnan(g2))
+        overlap = (g1 >= 0) & (g2 >= 0) if is_int else (~np.isnan(g1)) & (~np.isnan(g2))
         overlap_n = int(np.sum(overlap))
         if overlap_n == 0:
             continue
         g1_o = g1[overlap]
         g2_o = g2[overlap]
-        mismatches = np.zeros_like(g1_o, dtype=float)
+        mismatches = np.zeros(overlap_n, dtype=float)
         mismatches[np.abs(g1_o - g2_o) == 2] = 1.0
         mismatches[(g1_o == 1) | (g2_o == 1)] = 0.5
         pmr_values.append(float(np.mean(mismatches)))
@@ -137,11 +171,18 @@ def run_kinship(
     chromosomes: List[str] | None = None,
     positions: np.ndarray | None = None,
     calc_se: bool = True,
+    block_size_bp: int = 10_000_000,
+    include_relationship: bool = True,
 ) -> pd.DataFrame:
     source_mat = source_freqs[source_pops].to_numpy(dtype=float)
     valid_source = np.all(~np.isnan(source_mat), axis=1)
 
-    gt = query_genotypes[valid_source, :]
+    if query_sample_indices != list(range(query_genotypes.shape[1])):
+        gt = query_genotypes[valid_source][:, query_sample_indices]
+    else:
+        gt = query_genotypes[valid_source, :]
+    is_int = np.issubdtype(gt.dtype, np.integer)
+
     source_mat = source_mat[valid_source, :]
     n_valid_snps = int(gt.shape[0])
 
@@ -153,25 +194,42 @@ def run_kinship(
         missing_ids = q[q[source_pops].isna().any(axis=1)].index.tolist()
         raise ValueError(f"Missing ancestry proportions for individuals: {', '.join(missing_ids)}")
 
-    q_mat = q[source_pops].to_numpy(dtype=float)
-
-    avg_callrates = {}
-    within = {}
-    between = {}
+    avg_callrates: Dict[str, float] = {}
+    valid_callrates: Dict[str, np.ndarray] = {}
+    pop_sizes: Dict[str, float] = {}
+    pop_ploidies: Dict[str, str] = {}
+    within: Dict[str, np.ndarray] = {}
+    within_raw: Dict[str, np.ndarray] = {}
+    between: Dict[Tuple[str, str], np.ndarray] = {}
+    within_mean: Dict[str, float] = {}
+    between_mean: Dict[Tuple[str, str], float] = {}
 
     if fixed_epmr is None:
         for p_idx, pop in enumerate(source_pops):
+            pop_sizes[pop] = float(source_sizes.get(pop, 20.0))  # fallback to 20.0 if not provided
+            pop_ploidies[pop] = str(source_ploidies.get(pop, "pseudohaploid"))
             if pop in source_callrates:
-                avg_callrates[pop] = float(np.nanmean(source_callrates[pop][valid_source]))
+                cr_valid = source_callrates[pop][valid_source]
+                avg_callrates[pop] = float(np.nanmean(cr_valid))
+                if epmr_mode == "overlap":
+                    valid_callrates[pop] = cr_valid
             else:
                 avg_callrates[pop] = float(np.mean(~np.isnan(source_mat[:, p_idx])))
 
         for p_idx, pop in enumerate(source_pops):
             p = source_mat[:, p_idx]
-            size = float(source_sizes.get(pop, 20.0))  # fallback to 20.0 if not provided
-            ploidy = str(source_ploidies.get(pop, "pseudohaploid"))
-            corr = _correction_factor(size=size, ploidy=ploidy, avg_callrate=avg_callrates[pop])
-            within[pop] = corr * (2.0 * p * (1.0 - p))
+            raw_w = 2.0 * p * (1.0 - p)
+            if epmr_mode == "overlap" and pop in valid_callrates:
+                within_raw[pop] = raw_w
+            else:
+                corr = _correction_factor(
+                    size=pop_sizes[pop],
+                    ploidy=pop_ploidies[pop],
+                    avg_callrate=avg_callrates[pop],
+                )
+                w_arr = corr * raw_w
+                within[pop] = w_arr
+                within_mean[pop] = float(np.mean(w_arr))
 
         for a_idx, a in enumerate(source_pops):
             for b_idx, b in enumerate(source_pops):
@@ -179,7 +237,11 @@ def run_kinship(
                     continue
                 pa = source_mat[:, a_idx]
                 pb = source_mat[:, b_idx]
-                between[(a, b)] = pa * (1.0 - pb) + (1.0 - pa) * pb
+                b_arr = pa * (1.0 - pb) + (1.0 - pa) * pb
+                between[(a, b)] = b_arr
+                between_mean[(a, b)] = float(np.mean(b_arr))
+
+    del source_mat
 
     block_ids = np.empty(0, dtype=np.int64)
     n_blocks = 0
@@ -192,7 +254,7 @@ def run_kinship(
             chromosomes=chromosomes,
             positions=positions,
             valid_mask=valid_source,
-            block_size_bp=10_000_000,
+            block_size_bp=block_size_bp,
         )
         if fixed_epmr is None and epmr_mode == "all":
             n_all_j = np.bincount(block_ids, minlength=n_blocks).astype(float)
@@ -201,8 +263,12 @@ def run_kinship(
             for key, val in between.items():
                 between_block[key] = np.bincount(block_ids, weights=val, minlength=n_blocks)
 
+    if fixed_epmr is None and epmr_mode == "all":
+        within.clear()
+        between.clear()
+
     rows = []
-    sample_index = {sid: i for sid, i in zip(query_ids, query_sample_indices)}
+    sample_index = {sid: i for i, sid in enumerate(query_ids)}
 
     for id1, id2 in combinations(query_ids, 2):
         i1 = sample_index[id1]
@@ -210,7 +276,7 @@ def run_kinship(
 
         g1 = gt[:, i1]
         g2 = gt[:, i2]
-        overlap = (~np.isnan(g1)) & (~np.isnan(g2))
+        overlap = (g1 >= 0) & (g2 >= 0) if is_int else (~np.isnan(g1)) & (~np.isnan(g2))
         overlap_n = int(np.sum(overlap))
         if overlap_n == 0:
             row = {
@@ -220,18 +286,20 @@ def run_kinship(
                 "PMR": np.nan,
                 "EPMR": np.nan,
                 "OverlappingSNPs": 0,
-                "Relationship": "NA",
             }
+            if include_relationship:
+                row["Relationship"] = "NA"
             if calc_se:
                 row["SE"] = np.nan
-                row["Relationship_CI"] = "NA"
+                if include_relationship:
+                    row["Relationship_CI"] = "NA"
             rows.append(row)
             continue
 
         g1_o = g1[overlap]
         g2_o = g2[overlap]
 
-        mismatches = np.zeros_like(g1_o, dtype=float)
+        mismatches = np.zeros(overlap_n, dtype=float)
         mismatches[np.abs(g1_o - g2_o) == 2] = 1.0
         mismatches[(g1_o == 1) | (g2_o == 1)] = 0.5
         
@@ -241,23 +309,43 @@ def run_kinship(
         q1 = q.loc[id1, source_pops].to_numpy(dtype=float)
         q2 = q.loc[id2, source_pops].to_numpy(dtype=float)
 
-        epmr_site = np.empty(0, dtype=float)
         if fixed_epmr is not None:
             epmr = fixed_epmr
-        else:
-            epmr_site = np.zeros(n_valid_snps, dtype=float)
+        elif epmr_mode == "all":
+            epmr_val = 0.0
             for a_idx, a in enumerate(source_pops):
-                epmr_site += (q1[a_idx] * q2[a_idx]) * within[a]
+                epmr_val += float(q1[a_idx] * q2[a_idx]) * within_mean[a]
             for a_idx, a in enumerate(source_pops):
                 for b_idx, b in enumerate(source_pops):
                     if a_idx == b_idx:
                         continue
-                    epmr_site += (q1[a_idx] * q2[b_idx]) * between[(a, b)]
-
-            if epmr_mode == "all":
-                epmr = float(np.mean(epmr_site))
-            else:
-                epmr = float(np.mean(epmr_site[overlap]))
+                    epmr_val += float(q1[a_idx] * q2[b_idx]) * between_mean[(a, b)]
+            epmr = float(epmr_val)
+        else:
+            epmr_val = 0.0
+            for a_idx, a in enumerate(source_pops):
+                q_prod = float(q1[a_idx] * q2[a_idx])
+                if q_prod == 0.0:
+                    continue
+                if a in valid_callrates:
+                    avg_cr_o = float(np.nanmean(valid_callrates[a][overlap]))
+                    corr_o = _correction_factor(
+                        size=pop_sizes[a],
+                        ploidy=pop_ploidies[a],
+                        avg_callrate=avg_cr_o,
+                    )
+                    epmr_val += q_prod * corr_o * float(np.mean(within_raw[a][overlap]))
+                else:
+                    epmr_val += q_prod * float(np.mean(within[a][overlap]))
+            for a_idx, a in enumerate(source_pops):
+                for b_idx, b in enumerate(source_pops):
+                    if a_idx == b_idx:
+                        continue
+                    q_prod = float(q1[a_idx] * q2[b_idx])
+                    if q_prod == 0.0:
+                        continue
+                    epmr_val += q_prod * float(np.mean(between[(a, b)][overlap]))
+            epmr = float(epmr_val)
             
         theta = 1.0 - (pmr / epmr) if epmr > 0 else np.nan
 
@@ -268,8 +356,9 @@ def run_kinship(
             "PMR": pmr,
             "EPMR": epmr,
             "OverlappingSNPs": overlap_n,
-            "Relationship": classify_relationship(theta),
         }
+        if include_relationship:
+            row["Relationship"] = classify_relationship(theta)
 
         if calc_se:
             se = np.nan
@@ -288,10 +377,53 @@ def run_kinship(
                     if fixed_epmr is not None:
                         epmr_minus_j = np.full(n_act, fixed_epmr, dtype=float)
                     elif epmr_mode == "overlap":
-                        epmr_o = epmr_site[overlap]
-                        total_epmr_o = float(np.sum(epmr_o))
-                        epmr_j = np.bincount(blocks_o, weights=epmr_o, minlength=n_blocks)[active]
-                        epmr_minus_j = (total_epmr_o - epmr_j) / rem_n
+                        epmr_minus_j = np.zeros(n_act, dtype=float)
+                        for a_idx, a in enumerate(source_pops):
+                            q_prod = float(q1[a_idx] * q2[a_idx])
+                            if q_prod == 0.0:
+                                continue
+                            if a in valid_callrates:
+                                cr_o = valid_callrates[a][overlap]
+                                cr_valid_mask = ~np.isnan(cr_o)
+                                if np.all(cr_valid_mask):
+                                    total_cr_o = float(np.sum(cr_o))
+                                    cr_j = np.bincount(blocks_o, weights=cr_o, minlength=n_blocks)[active]
+                                    avg_cr_minus_j = (total_cr_o - cr_j) / rem_n
+                                else:
+                                    cr_clean = np.where(cr_valid_mask, cr_o, 0.0)
+                                    total_cr_o = float(np.sum(cr_clean))
+                                    cr_j = np.bincount(blocks_o, weights=cr_clean, minlength=n_blocks)[active]
+                                    cr_cnt_total = float(np.sum(cr_valid_mask))
+                                    cr_cnt_j = np.bincount(blocks_o, weights=cr_valid_mask.astype(float), minlength=n_blocks)[active]
+                                    rem_cr_cnt = cr_cnt_total - cr_cnt_j
+                                    avg_cr_minus_j = np.where(rem_cr_cnt > 0, (total_cr_o - cr_j) / rem_cr_cnt, avg_callrates[a])
+
+                                corr_minus_j = _correction_factor_array(
+                                    size=pop_sizes[a],
+                                    ploidy=pop_ploidies[a],
+                                    avg_callrate=avg_cr_minus_j,
+                                )
+                                w_o = within_raw[a][overlap]
+                                total_w_o = float(np.sum(w_o))
+                                w_j = np.bincount(blocks_o, weights=w_o, minlength=n_blocks)[active]
+                                epmr_minus_j += q_prod * corr_minus_j * ((total_w_o - w_j) / rem_n)
+                            else:
+                                w_o = within[a][overlap]
+                                total_w_o = float(np.sum(w_o))
+                                w_j = np.bincount(blocks_o, weights=w_o, minlength=n_blocks)[active]
+                                epmr_minus_j += q_prod * ((total_w_o - w_j) / rem_n)
+
+                        for a_idx, a in enumerate(source_pops):
+                            for b_idx, b in enumerate(source_pops):
+                                if a_idx == b_idx:
+                                    continue
+                                q_prod = float(q1[a_idx] * q2[b_idx])
+                                if q_prod == 0.0:
+                                    continue
+                                b_o = between[(a, b)][overlap]
+                                total_b_o = float(np.sum(b_o))
+                                b_j = np.bincount(blocks_o, weights=b_o, minlength=n_blocks)[active]
+                                epmr_minus_j += q_prod * ((total_b_o - b_j) / rem_n)
                     else:
                         total_epmr_all = epmr * float(n_valid_snps)
                         epmr_all_j = np.zeros(n_blocks, dtype=float)
@@ -318,8 +450,13 @@ def run_kinship(
                         var_jk = float(np.sum(((pseudo_j - theta_jk) ** 2) / (h_j - 1.0)) / float(n_act))
                         se = float(np.sqrt(max(var_jk, 0.0)))
 
+            se_binom = _binomial_se_floor(theta=theta, epmr=epmr, overlap_n=overlap_n)
+            if not np.isnan(se_binom):
+                se = se_binom if np.isnan(se) else max(se, se_binom)
+
             row["SE"] = se
-            row["Relationship_CI"] = classify_relationship_interval(theta, se)
+            if include_relationship:
+                row["Relationship_CI"] = classify_relationship_interval(theta, se)
 
         rows.append(row)
 
